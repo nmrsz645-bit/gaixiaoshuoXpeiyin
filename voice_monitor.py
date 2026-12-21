@@ -17,6 +17,7 @@ from pathlib import Path
 import runtime
 from edge_request_policy import EDGE_GATE, EdgeRequestDeferred, throttle_delay
 from novel_monitor.logging_setup import retained_file_handler
+from novel_monitor.temp_cleanup import SCAN_INTERVAL_SECONDS, cleanup_stale_temps
 from novel_monitor.file_utils import internal_queue_original_name, move_to_directory, recycle_expired_completed_file, same_title
 from novel_monitor.banned_rules_guard import banned_rules_guard
 from novel_monitor.deepseek_client import BannedRuleConfigError, find_banned_terms, load_banned_rules
@@ -1315,17 +1316,33 @@ def process_once(
     return count
 
 
+def cleanup_if_due(config, next_scan, stop_checker):
+    if time.monotonic() < next_scan or stop_checker():
+        return next_scan
+    try:
+        removed = cleanup_stale_temps(
+            Path(config["input_dir"]), Path(config["output_dir"]), BASE_DIR / "试听", stop_checker,
+        )
+        if removed:
+            logging.info("已自动清理超过 72 小时的临时文件 %d 个。", removed)
+    except Exception:
+        logging.exception("临时文件清理未完成，稍后再试，继续处理当前队列。")
+    return time.monotonic() + SCAN_INTERVAL_SECONDS
+
+
 def watch_forever(config=None, config_loader=load_config, processor=process_once, sleeper=time.sleep, stop_checker=should_stop):
     write_monitor_pid()
     write_monitor_start_time()
     try:
         recover_claimed_files(config or config_loader())
+        next_scan = 0
         while not stop_checker():
             poll_seconds = 5
             try:
                 current_config = config_loader()
                 ensure_dirs(current_config)
                 recover_claimed_files(current_config)
+                next_scan = cleanup_if_due(current_config, next_scan, stop_checker)
                 logging.info("开始监控: %s", current_config["input_dir"])
                 logging.info("输出目录: %s", current_config["output_dir"])
                 processor(current_config, stop_checker=stop_checker)

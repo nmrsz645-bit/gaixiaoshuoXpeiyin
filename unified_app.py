@@ -651,10 +651,12 @@ class UnifiedService:
 
     def _watch_voice(self) -> None:
         voice_monitor.setup_logging()
+        next_scan = 0
         while not self.stop_event.is_set():
             try:
                 config = voice_monitor.load_config()
                 voice_monitor.recover_claimed_files(config)
+                next_scan = voice_monitor.cleanup_if_due(config, next_scan, self.stop_event.is_set)
                 count = voice_monitor.process_once(
                     config,
                     processor=lambda path, current: voice_monitor.process_file(path, current, on_success=self._on_voice_success),

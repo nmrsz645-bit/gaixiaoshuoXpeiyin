@@ -270,7 +270,7 @@ def finalize_scene_text(text, banned_terms, replacements, mapping=()):
     return text, actions, updated
 
 
-def _voice_handoff_exists(output_dir: Path, job_id: str) -> bool:
+def voice_handoff_exists(output_dir: Path, job_id: str) -> bool:
     path = output_dir / ".voice-handoffs" / f"{job_id}.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -320,7 +320,7 @@ def _publish_staged(staged: Path, job_dir: Path, output_dir: Path, source_name: 
         if _same_text(staged, target):
             return target
         raise RuntimeError(f"配音队列目标已被其他内容占用，未覆盖: {target}")
-    if _voice_handoff_exists(target.parent, job_id):
+    if voice_handoff_exists(target.parent, job_id):
         return target
     if _voice_claim_exists(target.parent, target.name):
         return target
