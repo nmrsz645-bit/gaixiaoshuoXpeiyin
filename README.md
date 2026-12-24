@@ -1,5 +1,7 @@
 # 小说处理中心 1.0.36
 
+已发布 [Windows 完整包](https://luotuoqiluotuozhaoma-download.oss-cn-beijing.aliyuncs.com/updates/novel/releases/1.0.36/novel-processing-center-1.0.36-windows-x64.zip)。旧版继续静默更新，无需手动安装。见 [1.0.36 发布核验记录](docs/releases/2026-12-24-v1.0.36-results.md)。
+
 1.0.36 增加了临时文件自动清理。启动自动处理时检查一次，之后每隔至少一小时在下一轮配音扫描前复查。创建和最后修改都超过 72 小时，且确定属于程序遗留的临时文件，才会清理。清理数量记录在 `voice_monitor.log`。同名旧成品继续保存在回收目录，普通成品、试听、回执和续跑用的暂存文件均保留。
 
 1.0.35 已移除“AI 改写记录”按钮和日报生成，旧的日报 TXT 保留。程序继续按本地词表处理全文。见 [1.0.35 发布说明](docs/releases/2026-11-26-v1.0.35.md)。
