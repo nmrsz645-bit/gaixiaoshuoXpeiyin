@@ -1,4 +1,6 @@
-# 小说处理中心 1.0.36
+# 小说处理中心 1.0.37
+
+1.0.37 构建候选新增 [配音断点续跑、Edge 分段重试与自动流程页进度](docs/releases/2026-12-30-v1.0.37.md)。沿用静默更新。下方保留 1.0.36 已发布的下载记录。
 
 已发布 [Windows 完整包](https://luotuoqiluotuozhaoma-download.oss-cn-beijing.aliyuncs.com/updates/novel/releases/1.0.36/novel-processing-center-1.0.36-windows-x64.zip)。旧版继续静默更新，无需手动安装。见 [1.0.36 发布核验记录](docs/releases/2026-12-24-v1.0.36-results.md)。
 
@@ -18,11 +20,11 @@ Windows 本地 TXT 词语替换、企业微信发送与自动配音工具。
 
 ## 版本、源码和下载
 
-- 对应仓库：<https://github.com/nmrsz645-bit/gaixiaoshuoXpeiyin>，分支 `main`；[本版本 Release](https://github.com/nmrsz645-bit/gaixiaoshuoXpeiyin/releases/tag/v1.0.36) 提供完整 OSS 下载直链、校验文件与说明。大模型 ZIP 通过 OSS 分发。
+- 对应仓库为 <https://github.com/nmrsz645-bit/gaixiaoshuoXpeiyin>，分支 `main`。[1.0.36 Release](https://github.com/nmrsz645-bit/gaixiaoshuoXpeiyin/releases/tag/v1.0.36) 提供完整 OSS 下载直链、校验文件与说明。大模型 ZIP 通过 OSS 分发。
 - 本公开仓库维护正式版源码；测试版单独维护，不能误标为稳定版或擅自公开测试源码。
-- 1.0.36 沿用 1.0.31 的同名跳过与 24 小时同名成品回收。旧版说明见 [1.0.31](docs/releases/2026-11-10-v1.0.31.md)。
+- 1.0.37 沿用 1.0.31 的同名跳过与 24 小时同名成品回收。旧版说明见 [1.0.31](docs/releases/2026-11-10-v1.0.31.md)。
 - 开发者先读 [HANDOFF.md](HANDOFF.md)、[AGENTS.md](AGENTS.md) 和本次发布记录。源码、包、上传、网站和真实客户端验收分别报告。
-- 根 `version.json`、源码回退值及正式构建参数一致为 **1.0.36**。`build_github_release.py` 仅构建应用基础包，需要与 LuxTTS 模型和运行时组合才能正式分发。带 `-` 后缀的测试版继续跳过更新器。正式客户端使用静默更新。
+- 根 `version.json`、源码回退值及正式构建参数一致为 **1.0.37**。`build_github_release.py` 仅构建应用基础包，需要与 LuxTTS 模型和运行时组合才能正式分发。带 `-` 后缀的测试版继续跳过更新器。正式客户端使用静默更新。
 
 ## GitHub Latest 兼容约束
 

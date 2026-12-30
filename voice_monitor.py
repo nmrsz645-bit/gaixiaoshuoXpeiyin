@@ -42,6 +42,50 @@ class VoiceNameOccupiedError(RuntimeError):
     """The original TXT title is still present in the completed output."""
 
 
+class VoiceDeferred(Exception):
+    """A safe stop between segments, not a failed delivery or a retry attempt."""
+
+    def __init__(self, reason="turn"):
+        self.reason = reason
+        super().__init__(voice_error_message(self))
+
+
+def voice_error_message(error):
+    """The status panel and logs must never include the service URL or book text."""
+    if isinstance(error, VoiceDeferred):
+        return {
+            "stop": "已停止，保留配音进度",
+            "cpu": "显卡未完成，先处理其他书，稍后从断点转 CPU",
+        }.get(error.reason, "已保存分段进度，先处理其他书")
+    if isinstance(error, VoiceNameOccupiedError):
+        return "同名成品仍在，本轮跳过这本书"
+    if isinstance(error, (VoiceBannedTermError, BannedRuleConfigError)):
+        return "请核对本地词表或违禁词设置"
+    if isinstance(error, EdgeRequestDeferred):
+        return f"Edge 暂缓请求，约 {error.seconds} 秒后再试"
+    if throttle_delay(error) is not None:
+        return "Edge 请求受限（429），等待服务恢复"
+    if type(error).__name__ == "NoAudioReceived" or "Edge 未返回有效音频" in str(error):
+        return "Edge 没有返回有效音频"
+    if isinstance(error, TimeoutError):
+        return "配音超时，已保留文本"
+    if "Edge 与本地 LuxTTS" in str(error):
+        return "Edge、LuxTTS 均未完成，已保留文本和有效分段"
+    if "LuxTTS" in str(error):
+        return "LuxTTS 合成未完成，请检查本地运行环境和音色"
+    if isinstance(error, ValueError):
+        return "请检查配音参数或文本格式"
+    if isinstance(error, OSError):
+        return "文件或网络读写异常，请检查目录、空间和连接"
+    return "配音未完成，已保留文本"
+
+
+def _show_progress(config, engine, message):
+    notify = config.get("_voice_progress")
+    if callable(notify):
+        notify(engine, 0, 0, message)
+
+
 def ensure_voice_text_allowed(text, config):
     rules_dir = Path(config.get("banned_rules_dir") or BASE_DIR / "改写")
     banned_terms, _replacements = load_banned_rules(rules_dir)
@@ -837,67 +881,202 @@ def voices_from_number_files(config):
 
 
 async def edge_synthesize(text, output_path, config):
+    """Write one complete stream or leave the destination untouched."""
+    import edge_segments
     try:
         runtime.configure_certifi()
         import edge_tts
     except ImportError as exc:
         raise RuntimeError("缺少 edge-tts，请先运行 安装依赖.bat") from exc
 
-    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
     voice = select_voice(config)
-    logging.info("Using voice: %s", voice)
+    logging.info("Using voice: %s", voice if voice in ALL_CHINESE_VOICES else "custom")
     communicate = edge_tts.Communicate(
-        text,
-        voice,
-        rate=config["rate"],
-        volume=config["volume"],
-        pitch=config["pitch"],
+        text, voice, rate=config["rate"], volume=config["volume"], pitch=config["pitch"],
     )
+    idle_timeout = max(10, int(config.get("edge_idle_timeout_seconds", 120)))
+    stream = communicate.stream().__aiter__()
+    audio = bytearray()
+    deadline = time.monotonic() + idle_timeout
     try:
-        idle_timeout = max(10, int(config.get("edge_idle_timeout_seconds", 120)))
-        stream = communicate.stream().__aiter__()
-        with tmp_path.open("wb") as audio_file:
-            while True:
-                try:
-                    message = await asyncio.wait_for(anext(stream), timeout=idle_timeout)
-                except StopAsyncIteration:
-                    break
-                if message.get("type") == "audio":
-                    audio_file.write(message["data"])
-        if not _valid_mp3(tmp_path):
-            raise RuntimeError("Edge 未返回有效音频数据。")
-        tmp_path.replace(output_path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        while True:
+            # Sentence markers and empty packets are not signs of audio progress.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Edge 等待音频超时。")
+            try:
+                message = await asyncio.wait_for(anext(stream), timeout=remaining)
+            except StopAsyncIteration:
+                break
+            if message.get("type") == "audio" and message.get("data"):
+                if len(audio) + len(message["data"]) > edge_segments.MAX_AUDIO_BYTES:
+                    raise edge_segments.BadAudio()
+                audio.extend(message["data"])
+                deadline = time.monotonic() + idle_timeout
+    finally:
+        if hasattr(stream, "aclose"):
+            await stream.aclose()
+    # edge-tts 7.3.1 consumes turn.end internally and resets its chunk counter.
+    # A dropped socket can otherwise appear to finish cleanly after a valid prefix.
+    state = getattr(communicate, "state", None)
+    if isinstance(state, dict) and state.get("chunk_audio_bytes", 0):
+        raise edge_segments.BadAudio()
+    edge_segments.verify_audio(audio, _mpeg_layer3_frame)
+    with edge_segments.scratch(output_path) as tmp:
+        tmp.write(audio)
+        edge_segments.publish(tmp, output_path)
 
 
 async def edge_synthesize_with_retry(text, output_path, config, synthesize_func=None, sleeper=asyncio.sleep):
-    synthesize_func = synthesize_func or edge_synthesize
-    retry_count = max(0, int(config.get("edge_retry_count", 3)))
-    # Keep one chosen voice for every attempt on this text.
-    fixed_config = dict(config, voice=select_voice(config), use_random_voice=False)
+    """Keep the selected voice and retry just the interrupted part of a book."""
+    import edge_segments
+
+    send = synthesize_func or edge_synthesize
+    retries = min(3, max(0, int(config.get("edge_retry_count", 3))))
+    fixed = dict(config, voice=select_voice(config), use_random_voice=False)
+    parts = edge_segments.split_text(text)
+    notify = config.get("_voice_progress")
+    should_yield = config.get("_voice_yield")
+    stopped = config.get("_stop_voice")
+    sent = False
+
+    def check_turn():
+        if callable(stopped) and stopped():
+            raise VoiceDeferred("stop")
+        if callable(should_yield) and should_yield():
+            raise VoiceDeferred(config.get("_yield_reason") or "turn")
+
+    async def backoff(delay):
+        # Real workers may stop during a long backoff. The injected clock
+        # in diagnostics/tests advances the whole interval at once.
+        if callable(stopped) and sleeper is asyncio.sleep:
+            for _ in range(delay):
+                if stopped():
+                    raise VoiceDeferred("stop")
+                await sleeper(1)
+        else:
+            await sleeper(delay)
+
+    def report(message):
+        if callable(notify):
+            notify("Edge", index + 1, len(parts), message)
+
+    async def download(part, direct):
+        # Only short, uncached calls (e.g. the desktop interface test) can go
+        # straight to the destination. All book audio stays private until joined.
+        if direct:
+            await send(part, output_path, fixed)
+            return
+        tmp = Path(output_path).parent / (uuid.uuid4().hex + ".mp3.tmp")
+        try:
+            await send(part, tmp, fixed)
+            data = tmp.read_bytes()
+            edge_segments.verify_audio(data, _mpeg_layer3_frame)
+            return data
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    async def render(part, combined, cache):
+        nonlocal sent
+        halves = edge_segments.smaller(part)
+        pieces = (part,)
+        # The two halves can contain identical text. Bind checkpoints to their
+        # position as well as their content so both performances stay distinct.
+        slot = 3 * index
+        cached = cache.get(slot, part)
+        if not cached and halves:
+            cached = cache.get(slot + 1, halves[0])
+            if cached or cache.get(slot + 2, halves[1]):
+                pieces = halves
+        failures = 0
+        cursor = 0
+        backed_off = False
+        while cursor < len(pieces):
+            check_turn()
+            piece = pieces[cursor]
+            position = slot if len(pieces) == 1 else slot + cursor + 1
+            audio = cached or cache.get(position, piece)
+            cached = None
+            if audio:
+                report("已复用校验通过的音频")
+            else:
+                if sent and not backed_off:
+                    await sleeper(0.5)
+                sent = True
+                backed_off = False
+                report("正在接收音频" if len(pieces) == 1 else f"正在接收短段 {cursor + 1}/2")
+                check_turn()
+                try:
+                    audio = await download(piece, combined is None)
+                except Exception as error:
+                    cooldown = throttle_delay(error)
+                    if cooldown is not None:
+                        EDGE_GATE.pause(cooldown)
+                        report(f"服务限流（429），暂停 {cooldown} 秒")
+                        logging.warning("Edge 服务限流，暂停 Edge 请求约 %s 秒，保留待配音文本。", cooldown)
+                        raise EdgeRequestDeferred(cooldown, "Edge 返回 429，已暂停请求") from None
+                    if isinstance(error, (ValueError, VoiceDeferred, EdgeRequestDeferred, FileExistsError, PermissionError)):
+                        raise
+                    if isinstance(error, OSError) and error.filename is not None:
+                        # A local file failure cannot be fixed by repeating a network request.
+                        raise
+                    error_type = type(error).__name__
+                    if error_type == "NoAudioReceived":
+                        reason = "未收到音频"
+                    elif isinstance(error, edge_segments.BadAudio):
+                        reason = "音频不完整"
+                    elif isinstance(error, TimeoutError):
+                        reason = "请求超时"
+                    elif isinstance(error, ConnectionError) or error_type == "WebSocketError":
+                        reason = "连接中断"
+                    else:
+                        reason = "请求未完成"
+                    transient = is_transient_voice_error(error) or error_type in {
+                        "WebSocketError", "UnexpectedResponse", "UnknownResponse", "ClientPayloadError",
+                    }
+                    if failures >= retries:
+                        report(f"{reason}，本段暂未完成")
+                        if transient:
+                            EDGE_GATE.pause(30)
+                        # Keep exception types for injected adapters and safe, fixed
+                        # NoAudioReceived text. Network exceptions may contain URLs.
+                        if synthesize_func or error_type == "NoAudioReceived" or isinstance(error, edge_segments.BadAudio):
+                            raise
+                        if transient:
+                            raise RuntimeError(f"Edge 未返回有效音频数据，{reason}。") from None
+                        raise RuntimeError("Edge 请求未完成，请检查服务和连接。") from None
+                    split = transient and len(pieces) == 1 and bool(halves)
+                    if split:
+                        pieces = halves
+                    delay = 5 * (2 ** failures)
+                    failures += 1
+                    retry = "改用短段重试" if split else "重试"
+                    message = f"{reason}，{delay} 秒后{retry}（{failures}/{retries}）"
+                    report(message)
+                    logging.warning("Edge 第 %s/%s 段%s", index + 1, len(parts), message)
+                    await backoff(delay)
+                    backed_off = True
+                    continue
+                if combined is not None:
+                    cache.put(position, piece, audio)
+            if combined is not None:
+                combined.write(audio)
+            cursor += 1
+        report("本段已完成")
+
+    check_turn()
     EDGE_GATE.acquire()
     try:
-        for attempt in range(retry_count + 1):
-            try:
-                await synthesize_func(text, output_path, fixed_config)
-                return
-            except Exception as error:
-                cooldown = throttle_delay(error)
-                if cooldown is not None:
-                    EDGE_GATE.pause(cooldown)
-                    logging.warning("Edge 服务限流，暂停 Edge 请求约 %s 秒，保留待配音文本。", cooldown)
-                    raise EdgeRequestDeferred(cooldown, "Edge 返回 429，已暂停请求") from error
-                if isinstance(error, ValueError):
-                    raise
-                if attempt >= retry_count:
-                    if is_transient_voice_error(error):
-                        EDGE_GATE.pause(30)
-                    raise
-                delay = 5 * (2 ** attempt)
-                logging.warning("Edge 配音未完成，%s 秒后使用同一音色重试 (%s/%s)。", delay, attempt + 1, retry_count)
-                await sleeper(delay)
+        cache = edge_segments.Cache(text, fixed, _mpeg_layer3_frame)
+        if len(parts) == 1 and not edge_segments.smaller(parts[0]) and not cache.folder:
+            index = 0
+            await render(parts[0], None, cache)
+        else:
+            with edge_segments.scratch(output_path) as combined:
+                for index, part in enumerate(parts):
+                    await render(part, combined, cache)
+                check_turn()
+                edge_segments.publish(combined, output_path)
     finally:
         EDGE_GATE.release()
 
@@ -912,26 +1091,39 @@ async def synthesize(text, output_path, config):
         local_config = dict(config, voice=voice, use_random_voice=False,
                             lux_reference_path=str(profile["reference"]),
                             lux_reference_sha256=profile["sha256"])
+        if callable(config.get("_begin_lux")):
+            config["_begin_lux"]()
         logging.info("本地 LuxTTS 配音，音色：%s，语速：%s", profile["name"], config.get("lux_speed", 1.0))
-        await asyncio.to_thread(lux_tts.synthesize, text, output_path, local_config)
+        try:
+            await asyncio.to_thread(lux_tts.synthesize, text, output_path, local_config)
+        except lux_tts.LuxYield:
+            raise VoiceDeferred(config.get("_yield_reason") or "turn") from None
 
     engine = config.get("engine", "edge")
     if engine == "lux_tts":
         await use_lux()
         return "lux_tts"
     if engine == "edge_then_lux":
-        try:
-            await edge_synthesize_with_retry(text, output_path, config)
-            return "edge"
-        except Exception as exc:
-            if isinstance(exc, ValueError):
-                raise
-            logging.warning("Edge 配音暂时失败，切换本地 LuxTTS。错误类型：%s", type(exc).__name__)
+        if config.get("_resume_lux"):
+            _show_progress(config, "LuxTTS", "从本地分段断点继续")
+        else:
             try:
-                await use_lux()
-                return "lux_tts"
-            except Exception as local_error:
-                raise RuntimeError("Edge 与本地 LuxTTS 暂时未完成，已保留文本等待重试。") from local_error
+                await edge_synthesize_with_retry(text, output_path, config)
+                return "edge"
+            except (VoiceDeferred, ValueError):
+                raise
+            except Exception as exc:
+                if config.get("_voice_yield", lambda: False)():
+                    raise VoiceDeferred(config.get("_yield_reason") or "turn") from None
+                _show_progress(config, "LuxTTS", voice_error_message(exc) + "，转本地配音")
+                logging.warning("Edge 配音暂时失败，切换本地 LuxTTS。错误类型：%s", type(exc).__name__)
+        try:
+            await use_lux()
+            return "lux_tts"
+        except VoiceDeferred:
+            raise
+        except Exception as local_error:
+            raise RuntimeError("Edge 与本地 LuxTTS 暂时未完成，已保留文本等待重试。") from local_error
     if engine != "edge":
         raise ValueError("请选择 Edge、本地 LuxTTS 或 Edge 失败后本地 LuxTTS。")
     await edge_synthesize_with_retry(text, output_path, config)
@@ -1021,6 +1213,86 @@ def publish_completed_text(text_path, completed_text_path, receipt_path, receipt
         pass
 
 
+def _segment_folder(receipt_path, receipt):
+    # A path supplied by a receipt/config must never be a cleanup target.
+    token = receipt.get("segment_id")
+    if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token):
+        return None
+    key = hashlib.sha256((receipt_path.stem + ":" + token).encode("ascii")).hexdigest()
+    return receipt_path.parent / key[:32]
+
+
+def _finish_segments(receipt_path, receipt):
+    folder = _segment_folder(receipt_path, receipt)
+    if folder is None:
+        return
+    try:
+        if not folder.is_dir() or folder.is_symlink() or os.path.isjunction(folder):
+            return
+        import edge_segments
+        import lux_tts
+        edge_segments.cleanup(folder)
+        lux_tts.clear_checkpoints(folder)
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
+    except Exception as exc:
+        # The delivered audio is already authoritative. Never submit it twice.
+        logging.warning("成品已交付，保留未清理的分段文件（%s）", type(exc).__name__)
+
+
+def _book_config(config, receipt_path, receipt):
+    """Scope random voices and continuation state to one original queue item."""
+    run = dict(config)
+    if _segment_folder(receipt_path, receipt) is None:
+        receipt["segment_id"] = uuid.uuid4().hex
+    run["_checkpoint_dir"] = _segment_folder(receipt_path, receipt)
+    engine = run.get("engine", "edge")
+    choices = {key: config.get(key) for key in (
+        "engine", "voice", "use_random_voice", "random_voices", "rate", "volume", "pitch",
+        "lux_voice", "lux_use_random_voice", "lux_random_voices", "lux_backend", "lux_speed",
+    )}
+    preferences = hashlib.sha256(json.dumps(choices, sort_keys=True).encode()).hexdigest()
+    plan = receipt.get("voice_plan")
+    if not isinstance(plan, dict) or plan.get("preferences") != preferences:
+        plan = {"preferences": preferences}
+        receipt["voice_plan"] = plan
+    if engine in ("edge", "edge_then_lux") and run.get("voice"):
+        if not isinstance(plan.get("edge"), str) or not plan["edge"]:
+            plan["edge"] = select_voice(run)
+        run.update(voice=plan["edge"], use_random_voice=False)
+    if engine in ("lux_tts", "edge_then_lux"):
+        if not isinstance(plan.get("lux"), str) or not plan["lux"]:
+            plan["lux"] = select_lux_voice(run)
+        run.update(lux_voice=plan["lux"], lux_use_random_voice=False)
+    run["_resume_lux"] = plan.get("resume_lux") is True
+    if plan.get("resume_cpu") is True and run.get("lux_backend", "auto") == "auto":
+        run["lux_backend"] = "cpu"
+    run["_yield_reason"] = ""
+    previous_yield = config.get("_voice_yield")
+
+    def begin_lux():
+        # Persist the selected backend before work, including unexpected exits.
+        if engine == "edge_then_lux" and not plan.get("resume_lux"):
+            plan["resume_lux"] = True
+            _save_receipt(receipt_path, receipt)
+
+    def before_cpu():
+        plan["resume_cpu"] = True
+        _save_receipt(receipt_path, receipt)
+        if config.get("_other_books", lambda: False)():
+            run["_yield_reason"] = "cpu"
+
+    def should_yield():
+        if config.get("_stop_voice", lambda: False)():
+            run["_yield_reason"] = "stop"
+        if not run["_yield_reason"] and plan.get("resume_cpu") and config.get("_turn_expired", lambda: False)():
+            run["_yield_reason"] = "turn"
+        return bool(run["_yield_reason"] or (previous_yield and previous_yield()))
+
+    run.update(_begin_lux=begin_lux, _before_cpu=before_cpu, _voice_yield=should_yield)
+    return run
+
+
 def process_file(text_path, config, synthesize=synthesize, on_success=None):
     text_path = Path(text_path)
     conflict = existing_output_for(text_path, config)
@@ -1069,8 +1341,23 @@ def process_file(text_path, config, synthesize=synthesize, on_success=None):
                     "staged_audio_path": str(staged), "staged_audio_sha256": None,
                     "publish_audio_path": None, "publish_audio_sha256": None,
                 })
+                run = _book_config(config, receipt_path, receipt)
                 _save_receipt(receipt_path, receipt)
-                actual_engine = asyncio.run(synthesize(text, staged, config))
+                try:
+                    actual_engine = asyncio.run(synthesize(text, staged, run))
+                except VoiceDeferred as exc:
+                    if run["_yield_reason"] and run["_yield_reason"] != exc.reason:
+                        raise VoiceDeferred(run["_yield_reason"]) from None
+                    raise
+                except Exception:
+                    # A real local failure may try Edge again later. Retain all valid
+                    # chunks but never splice a half Edge book to a LuxTTS recording.
+                    plan = receipt["voice_plan"]
+                    if plan.get("resume_lux") or plan.get("resume_cpu"):
+                        plan.pop("resume_lux", None)
+                        plan.pop("resume_cpu", None)
+                        _save_receipt(receipt_path, receipt)
+                    raise
                 if not _valid_mp3(staged):
                     staged.unlink(missing_ok=True)
                     try:
@@ -1132,6 +1419,7 @@ def process_file(text_path, config, synthesize=synthesize, on_success=None):
         elif not config.get("keep_text_after_voice", True) or config.get("delete_source", True):
             text_path.unlink()
     receipt_path.unlink(missing_ok=True)
+    _finish_segments(receipt_path, receipt)
     engine_label = {"edge": "Edge", "lux_tts": "本地 LuxTTS"}.get(actual_engine, "历史配音")
     logging.info("已生成: [%s] %s", engine_label, output_path)
     if on_success:
@@ -1209,6 +1497,35 @@ def _is_direct_transient_voice_error(error):
     ))
 
 
+def _turn_config(path, config, clock, stop_checker, retries):
+    """No global time limit for healthy books. Yield at complete segment boundaries."""
+    started = clock()
+
+    def other_books():
+        for other in find_text_files(config):
+            if other == path or RETRY_STATE.get(str(other), (0, 0))[1] > clock():
+                continue
+            try:
+                if not existing_output_for(other, config, recycle_expired=False):
+                    return True
+            except (OSError, ValueError):
+                continue
+        return False
+
+    def turn_expired():
+        return clock() - started >= 180 and other_books()
+
+    def model_ready():
+        # Even a cold CPU load can take longer than the time slice. Give it
+        # a chance to save at least one new part before yielding to peers.
+        nonlocal started
+        started = clock()
+
+    return dict(config, _other_books=other_books, _stop_voice=stop_checker,
+                _model_ready=model_ready, _turn_expired=turn_expired,
+                _voice_yield=lambda: bool(retries and turn_expired()))
+
+
 def process_once(
     config,
     processor=process_file,
@@ -1225,17 +1542,29 @@ def process_once(
     count = 0
     stable_seconds = config.get("stable_seconds", 15)
     failed_items_path = config.get("failed_items_path")
-    for text_path in find_text_files(config):
+    # In Edge-only mode one transient failure can cool down the whole service.
+    # Rotate that book behind the others instead of trying the first title forever.
+    failed_items = load_failed_items(failed_items_path)
+    def priority(path):
+        key = str(path)
+        item = failed_items.get(key)
+        previous = str(item.get("last_failed_at", "")) if isinstance(item, dict) else ""
+        return bool(previous or key in RETRY_STATE), previous, RETRY_STATE.get(key, (0, 0))[1]
+
+    for text_path in sorted(find_text_files(config), key=priority):
         if stop_checker():
             break
         if config.get("engine") == "edge" and EDGE_GATE.remaining():
             # Wait without claiming or moving any queued book during the cooldown.
+            _show_progress(config, "Edge", f"服务冷却中，约 {int(EDGE_GATE.remaining()) + 1} 秒后再试")
             break
         key = str(text_path)
         claimed = None
         memory_failures, retry_after = RETRY_STATE.get(key, (0, 0))
         terminal_failures = failed_attempts(text_path, failed_items_path)
         if clock() < retry_after:
+            delay = max(1, int(retry_after - clock() + 0.99))
+            _show_progress(config, "队列", f"暂缓，约 {delay} 秒后可继续 · {public_queue_name(text_path, config)}")
             logging.info("Failed file is waiting to retry: %s", text_path)
             continue
         try:
@@ -1246,6 +1575,7 @@ def process_once(
                     continue
                 conflict = existing_output_for(text_path, config, recycle_expired=True)
             if conflict:
+                _show_progress(config, "队列", f"同名成品仍在，跳过本书 · {public_queue_name(text_path, config)}")
                 logging.info("同名配音成品仍在，跳过本书并继续处理其他书籍：%s（占用：%s）", text_path.name, conflict)
                 continue
             if stop_checker():
@@ -1255,7 +1585,8 @@ def process_once(
             if stop_checker():
                 release_claim(claimed, config)
                 break
-            if processor(claimed, config):
+            turn = _turn_config(text_path, config, clock, stop_checker, memory_failures or key in failed_items)
+            if processor(claimed, turn):
                 count += 1
                 RETRY_STATE.pop(key, None)
                 clear_failed_item(text_path, failed_items_path)
@@ -1263,6 +1594,15 @@ def process_once(
         except Exception as exc:
             if claimed is None:
                 logging.exception("配音文件领取失败，将在下一轮重试: %s", text_path)
+                continue
+            if isinstance(exc, VoiceDeferred):
+                if Path(claimed).exists():
+                    released = release_claim(claimed, config)
+                    if exc.reason != "stop":
+                        RETRY_STATE[str(released)] = (memory_failures, clock() + 5)
+                logging.info("配音暂停：%s（%s）", public_queue_name(text_path, config), voice_error_message(exc))
+                if stop_checker():
+                    break
                 continue
             if isinstance(exc, VoiceNameOccupiedError):
                 if Path(claimed).exists():
@@ -1312,7 +1652,8 @@ def process_once(
             delay = retry_delay_seconds(retry_failures)
             RETRY_STATE[key] = (retry_failures, clock() + delay)
             record_failed_item(Path(key), failed_items_path, attempts=terminal_failures, terminal=False)
-            logging.exception("处理失败，已保留源文本: %s", key)
+            logging.error("处理失败，已保留源文本: %s（%s，%s，%s 秒后可重试）",
+                          key, voice_error_message(exc), type(exc).__name__, delay)
     return count
 
 

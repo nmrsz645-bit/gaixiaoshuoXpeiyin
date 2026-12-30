@@ -71,7 +71,7 @@ _INSTANCE_MUTEX = None
 UPDATE_CHECK_INITIAL_DELAY_MS = 30_000
 UPDATE_CHECK_INTERVAL_MS = 10 * 60 * 1000
 APP_VERSION_FILE_NAME = "version.json"
-DEFAULT_APP_VERSION = "1.0.36"
+DEFAULT_APP_VERSION = "1.0.37"
 OFFICIAL_AI_SERVICE = "DeepSeek官方"
 BAILIAN_AI_SERVICE = "阿里云百炼"
 CUSTOM_AI_SERVICE = "自定义"
@@ -103,6 +103,14 @@ def read_app_version(version_paths=None) -> str:
 
 def app_window_title(version: str | None = None) -> str:
     return f"小说处理中心（改小说+配音） v{(version or read_app_version()).removeprefix('v')}"
+
+
+def initial_window_size(dpi, screen_width, screen_height):
+    # Keep the normal footprint. At larger font scales leave room for the status lines and log.
+    scale = dpi / 120 if dpi >= 140 else 1
+    width = min(round(900 * scale), max(900, screen_width - 32))
+    height = min(round(700 * scale), max(700, screen_height - 96))
+    return f"{width}x{height}"
 
 
 def acquire_single_instance() -> bool:
@@ -358,6 +366,8 @@ def test_edge_interface(voice_config: dict, edge_checker=None) -> str:
     except Exception as exc:
         if isinstance(exc, TimeoutError):
             reason = "测试超过 120 秒，请稍后再试。"
+        elif type(exc).__name__ == "NoAudioReceived":
+            reason = "Edge 没有返回音频。请稍后再试，或选择 edge_then_lux，失败时转本地 LuxTTS。"
         else:
             reason = str(exc).splitlines()[0]
             reason = re.sub(r"((?:https?|wss?)://[^\s\"'<>?]+)\?[^\s\"'<>]+", r"\1?[参数已隐藏]", reason)
@@ -514,6 +524,80 @@ def ensure_app_files() -> None:
     voice_monitor.save_config(voice)
 
 
+class VoiceProgress:
+    """One active book. Only the GUI reads snapshots, workers never call Tk."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ticket = None
+        self.title = self.engine = self.part = ""
+        self.message = "等待任务"
+        self.completed = self.issue = "暂无"
+
+    def begin(self, title):
+        with self.lock:
+            self.ticket = object()
+            self.title = re.sub(r"\.__rw_[0-9a-fA-F]{32}$", "", Path(title).stem)
+            self.engine = self.part = ""
+            self.message = "准备配音"
+            self.segment_issue = ""
+            self.started_at = time.monotonic()
+            return self.ticket
+
+    @staticmethod
+    def _note(message):
+        # The engine reports fixed diagnostic categories. Never render a raw URL or traceback.
+        if re.search(r"://|[a-z]:[\\/]|\\\\|[?&]\w+=|token=|api[_-]?key|password|bearer |\n", message, re.I):
+            return "配音状态有变化，请查看配音日志"
+        return message
+
+    def report(self, engine, current, total, message, *, ticket=None):
+        with self.lock:
+            if ticket is not self.ticket:
+                return  # A late callback from a previous book or a queue-level notice.
+            self.engine = self._note(engine) if engine != "队列" else ""
+            self.part = f"第 {current}/{total} 段" if 0 < current <= total else ""
+            self.message = self._note(message)
+            if self.message.startswith("监控异常") or (
+                self.title and re.search(r"失败|未收到|不完整|限流|超时|中断|未完成|没有返回|请求受限|暂缓", self.message)
+            ):
+                self.issue = self._record(self.message)
+                if self.title and self.part:
+                    self.segment_issue = self.message
+
+    def _record(self, description):
+        engine = "" if description.startswith(("Edge ", "LuxTTS ")) else self.engine
+        return "  ·  ".join(s for s in (time.strftime("%H:%M:%S"), engine, description, self.title) if s)
+
+    def finish(self, ticket, *, engine="", problem=""):
+        with self.lock:
+            if ticket is not self.ticket:
+                return
+            if problem:
+                detail = self._note(problem)
+                if self.segment_issue and self.segment_issue == self.message:
+                    detail = f"{self.segment_issue} · {detail}"
+                self.issue = self._record(detail)
+            else:
+                if engine == "edge":
+                    self.engine = "Edge"
+                elif engine == "lux_tts" and not self.engine.startswith("LuxTTS"):
+                    self.engine = "LuxTTS"
+                self.completed = self._record("")
+            self.title = self.engine = self.part = ""
+            self.message = "等待任务"
+            self.ticket = None
+
+    def snapshot(self, override=""):
+        with self.lock:
+            elapsed = ""
+            if self.ticket is not None:
+                mins, secs = divmod(int(time.monotonic() - self.started_at), 60)
+                elapsed = f"已用 {mins}:{secs:02d}"
+            detail = "  ·  ".join(s for s in (self.engine, self.part, self.message, elapsed, self.title) if s)
+            return (f"当前配音：{override or detail}", f"最近完成：{self.completed}", f"最近暂缓或异常：{self.issue}")
+
+
 class UnifiedService:
     RECOVERY_COOLDOWN_SECONDS = 30
 
@@ -526,6 +610,7 @@ class UnifiedService:
         self.started = False
         self.worker_recovery_after = {"rewrite": 0.0, "voice": 0.0}
         self.lifecycle_lock = threading.RLock()
+        self.voice_progress = VoiceProgress()
 
     def running(self) -> bool:
         rewrite_alive = bool(self.rewrite_service and self.rewrite_service.is_running())
@@ -649,17 +734,54 @@ class UnifiedService:
     def _on_voice_failure(self) -> None:
         self.daily_stats.add("voice_failed")
 
+    def voice_progress_lines(self):
+        status = ""
+        alive = self.voice_thread is not None and self.voice_thread.is_alive()
+        if self.stop_event.is_set():
+            status = "正在停止" if alive else "已停止"
+        elif not self.started:
+            status = "未启动"
+        elif not alive:
+            status = "监控线程已退出，等待恢复"
+        return self.voice_progress.snapshot(status)
+
+    def _voice_process(self, path, current):
+        ticket = self.voice_progress.begin(voice_monitor.public_queue_name(path, current))
+        problem = "本次配音未完成"
+        actual_engine = ""
+
+        def progress(engine, current, total, message):
+            self.voice_progress.report(engine, current, total, message, ticket=ticket)
+
+        def success(engine):
+            nonlocal actual_engine
+            actual_engine = engine
+            self._on_voice_success(engine)
+
+        try:
+            result = voice_monitor.process_file(path, dict(current, _voice_progress=progress), on_success=success)
+            if result:
+                problem = ""
+            return result
+        except Exception as exc:
+            state = "暂缓" if isinstance(exc, voice_monitor.VoiceDeferred) else "未完成"
+            problem = f"{state}，{voice_monitor.voice_error_message(exc)}"
+            raise
+        finally:
+            self.voice_progress.finish(ticket, engine=actual_engine, problem=problem)
+
     def _watch_voice(self) -> None:
         voice_monitor.setup_logging()
         next_scan = 0
         while not self.stop_event.is_set():
             try:
-                config = voice_monitor.load_config()
+                config = dict(voice_monitor.load_config(), _voice_progress=self.voice_progress.report)
+                self.voice_progress.report("队列", 0, 0, "等待任务")
                 voice_monitor.recover_claimed_files(config)
                 next_scan = voice_monitor.cleanup_if_due(config, next_scan, self.stop_event.is_set)
                 count = voice_monitor.process_once(
                     config,
-                    processor=lambda path, current: voice_monitor.process_file(path, current, on_success=self._on_voice_success),
+                    processor=self._voice_process,
                     on_failure=self._on_voice_failure,
                     stop_checker=self.stop_event.is_set,
                 )
@@ -667,7 +789,9 @@ class UnifiedService:
                     self.on_log(f"配音完成 {count} 个文件。")
                 delay = int(config.get("poll_seconds", 5))
             except Exception as exc:
-                self.on_log(f"配音监控异常：{exc}")
+                reason = voice_monitor.voice_error_message(exc)
+                self.voice_progress.report("队列", 0, 0, f"监控异常，5 秒后重试。{reason}")
+                self.on_log(f"配音监控异常：{reason}")
                 delay = 5
             self.stop_event.wait(delay)
 
@@ -677,7 +801,7 @@ class App(tk.Tk):
         super().__init__()
         ensure_app_files()
         self.title(app_window_title())
-        self.geometry("900x700")
+        self.geometry(initial_window_size(self.winfo_fpixels("1i"), self.winfo_screenwidth(), self.winfo_screenheight()))
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.service = UnifiedService(self.log)
         self.status = tk.StringVar(value="未启动")
@@ -689,6 +813,7 @@ class App(tk.Tk):
         self._interface_test_active = False
         self._build()
         self.refresh_status()
+        self.refresh_voice_progress()
         self.after(300, self.start)
         self.after(UPDATE_CHECK_INITIAL_DELAY_MS, self.check_for_updates)
 
@@ -715,10 +840,21 @@ class App(tk.Tk):
         tabs.add(page, text="自动流程")
         ttk.Label(page, text="待改小说 TXT  →  AI 改写  →  已改完成 TXT  →  自动配音  →  完成（TXT + MP3）", font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
         ttk.Label(page, text="遇到同名占用时，只跳过这本书，其他书继续处理。完成目录中的同名成品超过 24 小时后会自动回收，腾出文件名后继续处理这本书。最终 MP3 沿用原始 TXT 名称。", wraplength=780).pack(anchor="w", pady=(8, 0))
-        ttk.Label(page, text="配音失败时，TXT 会保留在“已改完成”，仅重试配音，不会重新改写。", wraplength=780).pack(anchor="w", pady=(10, 4))
-        ttk.Label(page, textvariable=self.counts).pack(anchor="w", pady=(8, 16))
-        ttk.Label(page, textvariable=self.today_stats, justify="left", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", pady=(0, 12))
-        ttk.Label(page, textvariable=self.progress, justify="left", wraplength=800).pack(anchor="w", pady=(0, 12))
+        ttk.Label(page, text="单本配音反复失败时，先处理其他书。已校验的分段保留，稍后继续配音，无需重新改写。", wraplength=780).pack(anchor="w", pady=(6, 4))
+        ttk.Label(page, textvariable=self.counts).pack(anchor="w", pady=(6, 8))
+        ttk.Label(page, textvariable=self.today_stats, justify="left", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
+        ttk.Label(page, textvariable=self.progress, justify="left", wraplength=800).pack(anchor="w", pady=(0, 6))
+        panel = ttk.Frame(page)
+        panel.pack(fill="x", pady=(0, 10))
+        self.voice_box = tk.Text(panel, height=4, width=1, wrap="char", state="disabled",
+                                 relief="flat", padx=7, pady=4, font=("Microsoft YaHei UI", 9))
+        scroll = ttk.Scrollbar(panel, command=self.voice_box.yview)
+        self.voice_box.configure(yscrollcommand=scroll.set)
+        self.voice_box.tag_configure("current", foreground="#125277")
+        self.voice_box.tag_configure("issue", foreground="#87490C")
+        scroll.pack(side="right", fill="y")
+        self.voice_box.pack(side="left", fill="x", expand=True)
+        self._voice_rows = None
         folders = ttk.Frame(page)
         folders.pack(anchor="w")
         for label, folder in (("待改小说", None), ("已改完成", REWRITTEN_DIR), ("改写失败", REWRITE_FAILED_DIR)):
@@ -728,12 +864,12 @@ class App(tk.Tk):
         ttk.Button(folders, text="重新尝试配音失败", command=self.retry_failed_voices).pack(side="left", padx=(0, 6))
         ttk.Button(folders, text="完成", command=lambda: self.open_folder(configured_output_dir(self.output_dir.get()))).pack(side="left", padx=(0, 6))
         guard = ttk.Frame(page)
-        guard.pack(anchor="w", pady=(14, 0))
+        guard.pack(anchor="w", pady=(8, 0))
         ttk.Label(guard, text="无人值守：").pack(side="left")
         ttk.Button(guard, text="启用开机自启 + 崩溃自动重启", command=self.enable_guard).pack(side="left")
         ttk.Button(guard, text="关闭", command=self.disable_guard).pack(side="left", padx=6)
         self.log_box = tk.Text(page, height=22, state="disabled")
-        self.log_box.pack(fill="both", expand=True, pady=(18, 0))
+        self.log_box.pack(fill="both", expand=True, pady=(10, 0))
 
     def _build_rewrite_tab(self, tabs) -> None:
         page = ttk.Frame(tabs, padding=16)
@@ -1073,6 +1209,21 @@ class App(tk.Tk):
             messagebox.showinfo("无人值守", "已关闭开机自启和崩溃自动重启。")
         except Exception as exc:
             messagebox.showerror("关闭失败", str(exc))
+
+    def refresh_voice_progress(self) -> None:
+        rows = self.service.voice_progress_lines()
+        if rows != self._voice_rows:
+            box = self.voice_box
+            top = box.yview()[0]
+            box.configure(state="normal")
+            box.delete("1.0", "end")
+            box.insert("end", rows[0] + "\n", "current")
+            box.insert("end", rows[1] + "\n")
+            box.insert("end", rows[2], "issue")
+            box.configure(state="disabled")
+            box.yview_moveto(top)
+            self._voice_rows = rows
+        self.after(400, self.refresh_voice_progress)
 
     def refresh_status(self) -> None:
         self.service.recover_dead_workers()
